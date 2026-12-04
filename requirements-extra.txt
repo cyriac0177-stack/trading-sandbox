@@ -1,0 +1,92 @@
+# Au mieux : chaque paquet est installé séparément. Un échec est noté dans /opt/failed_packages.txt
+# --- Trading : indicateurs et analyse technique
+TA-Lib
+pandas-ta
+pandas-ta-classic
+ta
+finta
+mplfinance
+tulipy
+# --- Trading : backtest et performance
+backtesting
+backtrader
+vectorbt
+quantstats
+empyrical-reloaded
+pyfolio-reloaded
+# --- Trading : portefeuille, risque, optimisation
+riskfolio-lib
+PyPortfolioOpt
+skfolio
+cvxpy
+arch
+QuantLib
+optuna
+hyperopt
+scikit-optimize
+# --- Trading : séries temporelles
+pmdarima
+hmmlearn
+sktime
+statsforecast
+prophet
+tsfresh
+stumpy
+ruptures
+tslearn
+# --- Trading : données de marché et courtiers (clients seulement, sans clés)
+yfinance
+ccxt
+oandapyV20
+fredapi
+alpha_vantage
+python-binance
+ib_insync
+alpaca-py
+polygon-api-client
+forex-python
+feedparser
+websockets
+requests-cache
+# --- Machine learning
+xgboost
+lightgbm
+catboost
+onnxruntime
+shap
+imbalanced-learn
+polars
+scikit-posthocs
+pingouin
+lifelines
+# --- Visualisation
+bokeh
+altair
+kaleido
+# --- Documents, images, médias
+markitdown
+markdown
+mammoth
+pytesseract
+pdf2image
+pikepdf
+img2pdf
+camelot-py
+tabula-py
+imageio
+moviepy
+Wand
+# --- Texte
+nltk
+textblob
+# --- Outils de développement
+ipython
+pytest
+black
+ruff
+mypy
+tenacity
+python-dotenv
+schedule
+apscheduler
+boto3
