@@ -51,6 +51,19 @@ echo "[boot] demarrage du serveur sur le port $PORT"
 ) &
 SERVER_PID=$!
 
+# Auto-test: un second serveur (cle aleatoire, port 8081, dossiers separes) passe les tests dans l'environnement reel.
+(
+  sleep 25
+  export TMPDIR="$BASE/selftest"; mkdir -p "$TMPDIR"
+  K="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
+  env SANDBOX_API_KEY="$K" SANDBOX_TRUST_GATEWAY=0 PORT=8081 PYTHONPATH="$SITE" python "$APP/sandbox_server.py" >"$BASE/selftest_server.log" 2>&1 &
+  TPID=$!
+  sleep 15
+  SANDBOX_URL=http://127.0.0.1:8081 SANDBOX_API_KEY="$K" python "$APP/test_sandbox.py" >"$BASE/selftest.log" 2>&1
+  echo "[selftest] ===== resultat ====="; cat "$BASE/selftest.log"
+  kill "$TPID" 2>/dev/null
+) &
+
 (
   export PIP_CONSTRAINT="$BASE/constraints.txt"
   echo "[extra] debut $(date -u +%FT%TZ)"
