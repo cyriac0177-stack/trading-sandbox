@@ -13,6 +13,8 @@ exec > >(tee -a "$LOG") 2>&1
 export PYTHONUSERBASE="$SYS" PIP_USER=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 export PIP_ONLY_BINARY=":all:" PYTHONUNBUFFERED=1 HOME="$BASE" LANG=C.UTF-8 LC_ALL=C.UTF-8
 export PORT="${PORT:-8080}"
+# Auth assuree par la passerelle OVH (acces prive avec jeton): aucun secret dans le conteneur
+export SANDBOX_TRUST_GATEWAY=1
 export PATH="$SYS/bin:$PATH"
 
 echo "[boot] $(date -u +%FT%TZ) telechargement des fichiers"

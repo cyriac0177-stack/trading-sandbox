@@ -3,6 +3,8 @@
 
 Variables d'environnement:
   SANDBOX_API_KEY   clé obligatoire (en-tête  Authorization: Bearer <clé>), 16 caractères minimum
+  SANDBOX_TRUST_GATEWAY=1  l'authentification est faite en amont par la passerelle de la plateforme
+                    (ex. OVH AI Deploy en accès privé): le serveur n'a alors aucun secret à protéger.
   PORT              port HTTP (défaut 8080)
   MAX_TIMEOUT       durée max d'une exécution en secondes (défaut 120)
   MEM_MB            mémoire max par exécution/session en Mo (défaut 3072)
@@ -37,6 +39,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 API_KEY = os.environ.get("SANDBOX_API_KEY", "")
+TRUST_GATEWAY = os.environ.get("SANDBOX_TRUST_GATEWAY") == "1" and not API_KEY
 PORT = int(os.environ.get("PORT", "8080"))
 MAX_TIMEOUT = int(os.environ.get("MAX_TIMEOUT", "120"))
 MEM_MB = int(os.environ.get("MEM_MB", "3072"))
@@ -53,7 +56,7 @@ SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 slots = threading.BoundedSemaphore(int(os.environ.get("MAX_PARALLEL", "4")))
 
-if not API_KEY or len(API_KEY) < 16:
+if not TRUST_GATEWAY and (not API_KEY or len(API_KEY) < 16):
     sys.exit("SANDBOX_API_KEY manquante ou trop courte (16 caractères minimum).")
 os.makedirs(ROOT, exist_ok=True)
 
@@ -355,6 +358,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def authorized(self):
+        if TRUST_GATEWAY:
+            return True
         got = self.headers.get("Authorization", "")
         return hmac.compare_digest(got.encode(), f"Bearer {API_KEY}".encode())
 
