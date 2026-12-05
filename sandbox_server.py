@@ -10,9 +10,15 @@ Variables d'environnement:
   MEM_MB            mémoire max par exécution/session en Mo (défaut 3072)
   MAX_SESSIONS      sessions simultanées max (défaut 8)
   SESSION_TTL       secondes d'inactivité avant fermeture d'une session (défaut 1800)
+  SANDBOX_HOST      adresse d'écoute (défaut 0.0.0.0 ; 127.0.0.1 derrière un proxy HTTPS)
+  SANDBOX_THREADS   threads BLAS/OpenMP/numba par noyau (défaut: nombre de CPU)
+  SANDBOX_NPROC / SANDBOX_NOFILE   limites de processus / fichiers ouverts par noyau (256 / 512)
+  SANDBOX_PIP_USER  1 (défaut): pip install --user dans /tmp/userbase ; 0: pip installe dans le venv
+  SANDBOX_PASSTHRU  noms de variables d'environnement (séparés par des virgules) à transmettre aux noyaux
+  SANDBOX_MAX_UPLOAD_MB  taille max d'un fichier envoyé par /upload (défaut 50)
 
 API (toutes sauf /health exigent la clé):
-  GET  /health
+  GET  /health                         -> {"ok", "sessions", "cpus", "threads", "version"}
   POST /run   {"code": "...", "language": "python"|"bash", "session_id": "abc",
                "timeout": 30, "stateful": true}
        -> {"stdout","stderr","returncode","timed_out","duration","files":[{name,size,base64?}],
@@ -21,8 +27,12 @@ API (toutes sauf /health exigent la clé):
      et les graphiques matplotlib sont renvoyés comme fichiers PNG.
   POST /reset {"session_id": "abc"}   ferme la session et efface ses fichiers
   GET  /files/<session_id>/<nom>      télécharge un fichier de la session
+  GET  /files/<session_id>            liste les fichiers de la session [{name,size}]
+  POST /upload {"session_id","name","base64"}   dépose un fichier dans la session
+       -> {"ok","name","size","sha256"}   (nom: lettres, chiffres, . _ - ; 128 caractères max)
 """
 import base64
+import hashlib
 import hmac
 import json
 import os
@@ -46,6 +56,16 @@ MEM_MB = int(os.environ.get("MEM_MB", "3072"))
 MEM_BYTES = MEM_MB * 1024 * 1024
 MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "8"))
 SESSION_TTL = int(os.environ.get("SESSION_TTL", "1800"))
+HOST = os.environ.get("SANDBOX_HOST", "0.0.0.0")
+NCPU = os.cpu_count() or 1
+THREADS = max(1, int(os.environ.get("SANDBOX_THREADS", str(NCPU))))
+NPROC = int(os.environ.get("SANDBOX_NPROC", "256"))
+NOFILE = int(os.environ.get("SANDBOX_NOFILE", "512"))
+CPU_LIMIT = (MAX_TIMEOUT + 5) * THREADS  # secondes de CPU (cumul de tous les threads)
+PIP_USER = os.environ.get("SANDBOX_PIP_USER", "1") == "1"
+PASSTHRU = [n.strip() for n in os.environ.get("SANDBOX_PASSTHRU", "").split(",") if n.strip()]
+MAX_UPLOAD = int(os.environ.get("SANDBOX_MAX_UPLOAD_MB", "50")) * 1024 * 1024
+VERSION = "3.0"
 MAX_OUT = 30_000
 MAX_FILE_INLINE = 400_000
 MAX_CODE = 300_000
@@ -67,8 +87,8 @@ import resource, sys
 M = {MEM_BYTES}
 resource.setrlimit(resource.RLIMIT_AS, (M, M))
 resource.setrlimit(resource.RLIMIT_FSIZE, (200*1024*1024,)*2)
-resource.setrlimit(resource.RLIMIT_NOFILE, (512, 512))
-resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))
+resource.setrlimit(resource.RLIMIT_NOFILE, ({NOFILE}, {NOFILE}))
+resource.setrlimit(resource.RLIMIT_NPROC, ({NPROC}, {NPROC}))
 from ipykernel import kernelapp
 kernelapp.launch_new_instance()
 """
@@ -91,16 +111,22 @@ from jupyter_client import KernelManager  # noqa: E402  (après JUPYTER_PATH)
 
 def base_env(workdir):
     env = {  # environnement minimal: aucun secret
-        "PATH": "/tmp/userbase/bin:" + os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "PATH": ("/tmp/userbase/bin:" if PIP_USER else "") + os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": workdir,
         "TMPDIR": workdir,
         "MPLBACKEND": "Agg",
         "MPLCONFIGDIR": os.path.join(KDIR, "mpl"),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONUNBUFFERED": "1",
-        "PYTHONUSERBASE": "/tmp/userbase",  # pip install --user persiste dans le conteneur
-        "PIP_USER": "1",
         "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        "OMP_NUM_THREADS": str(THREADS),
+        "OPENBLAS_NUM_THREADS": str(THREADS),
+        "MKL_NUM_THREADS": str(THREADS),
+        "NUMEXPR_NUM_THREADS": str(THREADS),
+        "NUMBA_NUM_THREADS": str(THREADS),
+        "VECLIB_MAXIMUM_THREADS": str(THREADS),
+        "POLARS_MAX_THREADS": str(THREADS),
+        "LOKY_MAX_CPU_COUNT": str(THREADS),
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "NUMBA_CACHE_DIR": os.path.join(KDIR, "numba"),
@@ -110,18 +136,24 @@ def base_env(workdir):
         "JUPYTER_DATA_DIR": os.path.join(KDIR, "data"),
         "JUPYTER_PATH": KDIR,
     }
+    if PIP_USER:
+        env["PYTHONUSERBASE"] = "/tmp/userbase"  # pip install --user persiste dans le conteneur
+        env["PIP_USER"] = "1"
     if os.environ.get("PYTHONPATH"):
         env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+    for name in PASSTHRU:
+        if name in os.environ:
+            env[name] = os.environ[name]
     return env
 
 
 def proc_limits():
     os.setsid()
     resource.setrlimit(resource.RLIMIT_AS, (MEM_BYTES, MEM_BYTES))
-    resource.setrlimit(resource.RLIMIT_CPU, (MAX_TIMEOUT + 5, MAX_TIMEOUT + 5))
+    resource.setrlimit(resource.RLIMIT_CPU, (CPU_LIMIT, CPU_LIMIT))
     resource.setrlimit(resource.RLIMIT_FSIZE, (200 * 1024 * 1024,) * 2)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (512, 512))
-    resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (NOFILE, NOFILE))
+    resource.setrlimit(resource.RLIMIT_NPROC, (NPROC, NPROC))
 
 
 def clip(text):
@@ -363,17 +395,25 @@ class Handler(BaseHTTPRequestHandler):
         got = self.headers.get("Authorization", "")
         return hmac.compare_digest(got.encode(), f"Bearer {API_KEY}".encode())
 
-    def read_json(self):
+    def read_json(self, limit=None):
         n = int(self.headers.get("Content-Length", "0"))
-        if n <= 0 or n > MAX_CODE + 10_000:
+        if n <= 0 or n > (limit or MAX_CODE + 10_000):
             raise ValueError("corps vide ou trop grand")
         return json.loads(self.rfile.read(n))
 
     def do_GET(self):
         if self.path == "/health":
-            return self.send_json(200, {"ok": True, "sessions": len(sessions)})
+            return self.send_json(200, {"ok": True, "sessions": len(sessions), "cpus": NCPU,
+                                        "threads": THREADS, "version": VERSION})
         if not self.authorized():
             return self.send_json(401, {"error": "clé API invalide"})
+        m = re.match(r"^/files/([A-Za-z0-9_-]{1,64})/?$", self.path)
+        if m:
+            wd = os.path.join(ROOT, m.group(1))
+            names = sorted(os.listdir(wd)) if os.path.isdir(wd) else []
+            return self.send_json(200, {"files": [
+                {"name": f, "size": os.path.getsize(os.path.join(wd, f))}
+                for f in names if f not in ("_run.py", "_cmd.sh") and os.path.isfile(os.path.join(wd, f))]})
         m = re.match(r"^/files/([A-Za-z0-9_-]{1,64})/([^/]+)$", self.path)
         if m and m.group(2) not in ("_run.py", "_cmd.sh") and ".." not in m.group(2):
             path = os.path.join(ROOT, m.group(1), m.group(2))
@@ -391,13 +431,32 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized():
             return self.send_json(401, {"error": "clé API invalide"})
         try:
-            body = self.read_json()
+            body = self.read_json(MAX_UPLOAD * 4 // 3 + 10_000 if self.path == "/upload" else None)
             sid = str(body.get("session_id", "default"))
             if not SESSION_RE.match(sid):
                 return self.send_json(400, {"error": "session_id invalide"})
             if self.path == "/reset":
                 drop_session(sid)
                 return self.send_json(200, {"ok": True})
+            if self.path == "/upload":
+                name = str(body.get("name", ""))
+                if (not re.match(r"^[A-Za-z0-9._-]{1,128}$", name) or name.startswith(".")
+                        or name in ("_run.py", "_cmd.sh")):
+                    return self.send_json(400, {"error": "nom de fichier invalide"})
+                try:
+                    data = base64.b64decode(str(body.get("base64", "")), validate=True)
+                except Exception:
+                    return self.send_json(400, {"error": "base64 invalide"})
+                if len(data) > MAX_UPLOAD:
+                    return self.send_json(413, {"error": "fichier trop gros"})
+                wd = os.path.join(ROOT, sid)
+                os.makedirs(wd, exist_ok=True)
+                tmp = os.path.join(wd, f".{name}.part")
+                with open(tmp, "wb") as fh:
+                    fh.write(data)
+                os.replace(tmp, os.path.join(wd, name))
+                return self.send_json(200, {"ok": True, "name": name, "size": len(data),
+                                            "sha256": hashlib.sha256(data).hexdigest()})
             if self.path == "/run":
                 code = body.get("code")
                 language = body.get("language", "python")
@@ -420,5 +479,5 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     threading.Thread(target=reaper, daemon=True).start()
-    print(f"Bac à sable prêt sur le port {PORT}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    print(f"Bac à sable v{VERSION} prêt sur {HOST}:{PORT} ({NCPU} CPU, {THREADS} threads, {MEM_MB} Mo/noyau)", flush=True)
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
